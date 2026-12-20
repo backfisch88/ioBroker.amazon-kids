@@ -438,7 +438,7 @@ describe('adapter', () => {
 
         const before = requests.length;
         await adapter.onStateChange(`${id}.windowsToday`, { val: 'bis 18 Uhr', ack: false });
-        await adapter.onStateChange(`${id}.limitToday`, { val: 0, ack: false });
+        await adapter.onStateChange(`${id}.limitToday`, { val: -2, ack: false });
         assert.strictEqual(requests.length, before);
 
         await adapter.onStateChange(`${id}.windowsToday`, { val: '6:00-07:30, 10:00-18:00', ack: false });
@@ -470,6 +470,19 @@ describe('adapter', () => {
             second.body.periodConfigurations.find(day => day.name === weekday).timeLimits.contentTimeLimits.ALL,
             90,
         );
+
+        // 0 locks the day with a one minute window and keeps the limit, -1 switches the limit off
+        await adapter.onStateChange(`${id}.limitToday`, { val: 0, ack: false });
+        const locked = requests
+            .filter(entry => entry.method === 'PUT')[2]
+            .body.periodConfigurations.find(day => day.name === weekday);
+        assert.deepStrictEqual(locked.curfewConfigList, [{ start: '02:00', end: '02:01', type: null, enabled: true }]);
+        assert.strictEqual(locked.timeLimits.contentTimeLimits.ALL, 75);
+        await adapter.onStateChange(`${id}.limitToday`, { val: -1, ack: false });
+        const unlimited = requests
+            .filter(entry => entry.method === 'PUT')[3]
+            .body.periodConfigurations.find(day => day.name === weekday);
+        assert.strictEqual(unlimited.timeLimits.contentTimeLimitsEnabled, false);
     });
 
     it('switches learning goals first and repairs button definitions', async () => {
@@ -562,6 +575,7 @@ describe('adapter', () => {
         const timer = [...adapter.timers].find(entry => entry.ms < 5 * 60000);
         adapter.timers.delete(timer);
         await timer.fn();
+        await new Promise(resolve => setImmediate(resolve));
         assert.strictEqual(puts(), 1);
 
         await adapter.onStateChange(`${id}.restoreDaily`, { val: true, ack: false });
@@ -571,6 +585,87 @@ describe('adapter', () => {
         assert.ok(!JSON.stringify(stored).includes('22:00'));
         await adapter.restoreDaily();
         assert.strictEqual(puts(), 2);
+    });
+
+    it('sets the limit chosen for the next day after the nightly restore', async () => {
+        const names = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+        const weekday = new Intl.DateTimeFormat('en-US', { weekday: 'long' }).format(new Date());
+        const tomorrow = names[(names.indexOf(weekday) + 1) % 7];
+        let stored = JSON.parse(JSON.stringify(limits));
+        // in the test the day does not change, so today and tomorrow have the same limit
+        for (const day of stored.periodConfigurations.filter(entry => [weekday, tomorrow].includes(entry.name))) {
+            day.timeLimits.contentTimeLimits.ALL = 100;
+        }
+        const { adapter, requests } = await start(config, (url, init) => {
+            if (url.includes('set-time-limit-v2')) {
+                stored = { periodConfigurations: JSON.parse(init.body).periodConfigurations };
+                return response(200, { json: {} });
+            }
+            if (url.includes('time-limit')) {
+                return response(200, { json: stored });
+            }
+            return dashboard(url);
+        });
+        const id = 'amazon-kids.0.children.Ben.schedule';
+        const planned = () => adapter.states.get('children.Ben.schedule.limitTomorrow');
+        const puts = () => requests.filter(entry => entry.method === 'PUT').length;
+        const today = () => stored.periodConfigurations.find(day => day.name === weekday).timeLimits;
+
+        const definition = adapter.objects.get('children.Ben.schedule.limitTomorrow').common;
+        assert.strictEqual(definition.min, -1);
+        assert.ok(definition.name.includes('0 = locked all day, -1 = no limit'));
+        assert.strictEqual(adapter.objects.get('children.Ben.schedule.limitToday').common.min, -1);
+
+        // without a template it starts with the limit of the next day
+        assert.deepStrictEqual(planned(), { val: 100, ack: true });
+        await adapter.onStateChange(`${id}.saveTemplate`, { val: true, ack: false });
+        assert.deepStrictEqual(planned(), { val: 100, ack: true });
+
+        await adapter.onStateChange(`${id}.limitTomorrow`, { val: 9999, ack: false });
+        await adapter.onStateChange(`${id}.limitTomorrow`, { val: -2, ack: false });
+        assert.deepStrictEqual(planned(), { val: 100, ack: true });
+
+        // an unchanged value writes nothing
+        await adapter.restoreDaily();
+        assert.strictEqual(puts(), 0);
+
+        // a chosen limit is set after the template and the state shows the next day again
+        await adapter.onStateChange(`${id}.limitTomorrow`, { val: 45, ack: false });
+        assert.deepStrictEqual(planned(), { val: 45, ack: true });
+        assert.strictEqual(puts(), 0);
+        await adapter.restoreDaily();
+        assert.strictEqual(puts(), 1);
+        assert.strictEqual(today().contentTimeLimits.ALL, 45);
+        assert.deepStrictEqual(planned(), { val: 100, ack: true });
+        await adapter.restoreDaily();
+        assert.strictEqual(puts(), 1);
+
+        // 0 locks the tablet with a one minute window and leaves the limit alone
+        await adapter.onStateChange(`${id}.limitTomorrow`, { val: 0, ack: false });
+        assert.deepStrictEqual(planned(), { val: 0, ack: true });
+        await adapter.restoreDaily();
+        assert.deepStrictEqual(stored.periodConfigurations.find(day => day.name === weekday).curfewConfigList, [
+            { start: '02:00', end: '02:01', type: null, enabled: true },
+        ]);
+        assert.strictEqual(today().contentTimeLimits.ALL, 45);
+        assert.deepStrictEqual(planned(), { val: 100, ack: true });
+
+        // -1 switches the limit off for that day
+        await adapter.onStateChange(`${id}.limitTomorrow`, { val: -1, ack: false });
+        assert.deepStrictEqual(planned(), { val: -1, ack: true });
+        await adapter.restoreDaily();
+        assert.strictEqual(today().contentTimeLimitsEnabled, false);
+        assert.deepStrictEqual(planned(), { val: 100, ack: true });
+
+        // with the template switched on the next night brings the limit back
+        await adapter.onStateChange(`${id}.restoreDaily`, { val: true, ack: false });
+        await adapter.restoreDaily();
+        assert.strictEqual(today().contentTimeLimitsEnabled, true);
+        assert.strictEqual(today().contentTimeLimits.ALL, 100);
+        assert.strictEqual(
+            stored.periodConfigurations.find(day => day.name === weekday).curfewConfigList[0].start,
+            '10:00',
+        );
     });
 
     it('pauses all children and removes bonus time', async () => {
@@ -645,6 +740,80 @@ describe('adapter', () => {
         await adapter.onStateChange(`${id}.pause`, { val: 99999, ack: false });
         await adapter.onStateChange(`${id}.bonusTime`, { val: 'abc', ack: false });
         assert.strictEqual(requests.length, count);
+    });
+
+    it('keeps the connection state when only a command fails', async () => {
+        const failing = (url, init) =>
+            init.method === 'PUT' && url.includes('set-bonus-time') ? response(500) : dashboard(url, init);
+        const { adapter } = await start(config, failing);
+        await adapter.onStateChange('amazon-kids.0.children.Ben.control.bonusTime', { val: 15, ack: false });
+        assert.deepStrictEqual(adapter.states.get('info.connection'), { val: true, ack: true });
+        assert.ok(adapter.logs.includes('warn: Command failed: PUT /ajax/set-bonus-time -> HTTP 500'));
+        assert.strictEqual(adapter.lastError, '');
+    });
+
+    it('acknowledges rejected and unchanged schedule commands with the current value', async () => {
+        const { adapter, requests } = await start(config, dashboard);
+        const id = 'amazon-kids.0.children.Ben.schedule';
+        const state = name => adapter.states.get(`children.Ben.schedule.${name}`);
+        const count = requests.length;
+
+        adapter.states.set('children.Ben.schedule.windowsToday', { val: 'bis 18 Uhr', ack: false });
+        await adapter.onStateChange(`${id}.windowsToday`, { val: 'bis 18 Uhr', ack: false });
+        assert.deepStrictEqual(state('windowsToday'), { val: '06:00-07:30, 10:00-17:00', ack: true });
+
+        adapter.states.set('children.Ben.schedule.limitToday', { val: -2, ack: false });
+        await adapter.onStateChange(`${id}.limitToday`, { val: -2, ack: false });
+        assert.deepStrictEqual(state('limitToday'), { val: 75, ack: true });
+
+        // same value as the rules already have: nothing is sent, the value is acknowledged
+        adapter.states.set('children.Ben.schedule.limitToday', { val: 75, ack: false });
+        await adapter.onStateChange(`${id}.limitToday`, { val: 75, ack: false });
+        assert.deepStrictEqual(state('limitToday'), { val: 75, ack: true });
+
+        adapter.states.set('children.Ben.schedule.limitTomorrow', { val: 9999, ack: false });
+        await adapter.onStateChange(`${id}.limitTomorrow`, { val: 9999, ack: false });
+        assert.deepStrictEqual(state('limitTomorrow'), { val: 75, ack: true });
+        assert.ok(!requests.slice(count).some(entry => entry.method === 'PUT'));
+    });
+
+    it('shows a locked day as 0 and a day without limit as -1', async () => {
+        const variant = change => (url, init) =>
+            url.includes('get-adjusted-time-limits') || url.includes('get-time-limit-v2')
+                ? response(200, { json: { periodConfigurations: limits.periodConfigurations.map(change) } })
+                : dashboard(url, init);
+
+        const locked = await start(
+            config,
+            variant(day => ({
+                ...day,
+                curfewConfigList: [{ start: '02:00', end: '02:01', type: null, enabled: true }],
+            })),
+        );
+        assert.deepStrictEqual(locked.adapter.states.get('children.Ben.schedule.limitToday'), { val: 0, ack: true });
+        assert.deepStrictEqual(locked.adapter.states.get('children.Ben.schedule.limitTomorrow'), { val: 0, ack: true });
+        assert.deepStrictEqual(locked.adapter.states.get('children.Ben.limits.minutesToday'), { val: 75, ack: true });
+
+        const off = await start(
+            config,
+            variant(day => ({ ...day, timeLimits: { contentTimeLimitsEnabled: false } })),
+        );
+        assert.deepStrictEqual(off.adapter.states.get('children.Ben.schedule.limitToday'), { val: -1, ack: true });
+        assert.deepStrictEqual(off.adapter.states.get('children.Ben.schedule.limitTomorrow'), { val: -1, ack: true });
+    });
+
+    it('keeps polling when handling an error fails', async () => {
+        let broken = false;
+        const { adapter } = await start(config, (url, init) => (broken ? response(500) : dashboard(url, init)));
+        const timer = [...adapter.timers][0];
+        adapter.timers.delete(timer);
+        adapter.handleError = async () => {
+            throw new Error('boom');
+        };
+        broken = true;
+        await timer.fn();
+        assert.ok(adapter.logs.includes('warn: Handling the error failed: boom'));
+        assert.strictEqual(adapter.timers.size, 1);
     });
 
     it('reports an expired session once and never logs the cookies', async () => {

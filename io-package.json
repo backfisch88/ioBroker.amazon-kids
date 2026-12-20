@@ -1,8 +1,21 @@
 {
     "common": {
         "name": "amazon-kids",
-        "version": "0.1.3",
+        "version": "0.1.4",
         "news": {
+            "0.1.4": {
+                "en": "limit for the next day, 0 and -1 for the daily limit, session renewal and connection state fixed",
+                "de": "Limit für den nächsten Tag, 0 und -1 beim Tageslimit, Sitzungserneuerung und Verbindungsstatus korrigiert",
+                "ru": "лимит на следующий день, 0 и -1 для дневного лимита, исправлены обновление сессии и состояние соединения",
+                "pt": "limite para o dia seguinte, 0 e -1 no limite diário, renovação da sessão e estado da ligação corrigidos",
+                "nl": "limiet voor de volgende dag, 0 en -1 bij de daglimiet, sessievernieuwing en verbindingsstatus gecorrigeerd",
+                "fr": "limite pour le jour suivant, 0 et -1 pour la limite du jour, renouvellement de session et état de connexion corrigés",
+                "it": "limite per il giorno successivo, 0 e -1 per il limite giornaliero, rinnovo della sessione e stato della connessione corretti",
+                "es": "límite para el día siguiente, 0 y -1 en el límite diario, renovación de sesión y estado de conexión corregidos",
+                "pl": "limit na następny dzień, 0 i -1 dla limitu dziennego, poprawione odnawianie sesji i stan połączenia",
+                "uk": "ліміт на наступний день, 0 і -1 для денного ліміту, виправлено оновлення сесії та стан з'єднання",
+                "zh-cn": "次日限额，每日限额支持 0 和 -1，修复会话更新和连接状态"
+            },
             "0.1.3": {
                 "en": "rejected commands renew the session and are sent again",
                 "de": "abgelehnte Befehle erneuern die Sitzung und werden erneut gesendet",

@@ -28,7 +28,10 @@ const { summarizeUsage } = require('./lib/usage');
 const POLL_MIN = 5;
 const POLL_MAX = 1440;
 const POLL_DEFAULT = 15;
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const MINUTES_MAX = 1440;
+// A one minute window at night keeps the tablet locked all day, the limit stays as it is.
+const BLOCK_WINDOW = { start: '02:00', end: '02:01' };
 const PORT_DEFAULT = 3457;
 const HOUSEHOLD_REFRESH_MS = 6 * 60 * 60 * 1000;
 const SESSION_REFRESH_MS = 4 * 24 * 60 * 60 * 1000;
@@ -36,6 +39,14 @@ const SESSION_REFRESH_TIMEOUT_MS = 60000;
 const CLOCK_INTERVAL_MS = 60000;
 const RESTORE_JITTER_MS = 5 * 60000;
 const GOAL_COMMANDS = { goalAppToday: 'APP', goalVideoToday: 'VIDEO', goalAudibleToday: 'AUDIBLE' };
+// Schedule states that show a value of today's rules and are changed by writing them
+const SCHEDULE_COMMANDS = [
+    'windowsToday',
+    'limitToday',
+    'learnFirstToday',
+    'limitEnabledToday',
+    ...Object.keys(GOAL_COMMANDS),
+];
 
 const WEBSITE_COMMANDS = {
     blockWebsite: ['restricted', true],
@@ -239,11 +250,24 @@ const CHILD_STATES = [
     {
         id: 'schedule.limitToday',
         common: {
-            name: 'Change the total screen time limit of this weekday',
+            name: 'Change the total screen time limit of this weekday, 0 = locked all day, -1 = no limit',
             type: 'number',
             role: 'level',
             unit: 'min',
-            min: 1,
+            min: -1,
+            max: MINUTES_MAX,
+            read: true,
+            write: true,
+        },
+    },
+    {
+        id: 'schedule.limitTomorrow',
+        common: {
+            name: 'Total screen time limit for the next day, starts with the value of the template, 0 = locked all day, -1 = no limit',
+            type: 'number',
+            role: 'level',
+            unit: 'min',
+            min: -1,
             max: MINUTES_MAX,
             read: true,
             write: true,
@@ -459,6 +483,7 @@ class AmazonKids extends utils.Adapter {
         this.clockTimer = null;
         this.restoreTimer = null;
         this.renewing = null;
+        this.syncedLimits = new Map();
         this.refreshWarned = false;
         this.pausedUntil = new Map();
         this.checkedObjects = new Set();
@@ -514,6 +539,11 @@ class AmazonKids extends utils.Adapter {
 
         this.dataDir = utils.getAbsoluteInstanceDataDir(this);
         this.login = new AmazonLogin();
+        if (this.login.patchError) {
+            this.log.warn(
+                `The login page patch could not be applied, the Amazon login may fail: ${this.login.patchError}`,
+            );
+        }
         this.session = await this.loadSession();
         if (this.session) {
             this.useCookies(this.session.localCookie);
@@ -545,6 +575,7 @@ class AmazonKids extends utils.Adapter {
                 cookies,
                 timeZone: this.getTimeZone(),
                 renew: () => this.renewSession(),
+                log: message => this.log.debug(message),
             });
         }
     }
@@ -706,13 +737,24 @@ class AmazonKids extends utils.Adapter {
             }
             await this.setState('info.connection', true, true);
         } catch (error) {
-            await this.handleError(error);
-            if (error instanceof AuthError && !this.manualCookies) {
-                await this.startLogin();
+            try {
+                await this.handleError(error);
+                if (error instanceof AuthError && !this.manualCookies) {
+                    await this.startLogin();
+                }
+            } catch (inner) {
+                // The next poll must still be scheduled.
+                this.log.warn(`Handling the error failed: ${inner instanceof Error ? inner.message : inner}`);
             }
         }
         if (!this.unloaded && !this.loginActive) {
-            this.pollTimer = this.setTimeout(() => this.poll(), this.pollIntervalMs);
+            this.pollTimer = this.setTimeout(
+                () =>
+                    this.poll().catch(error =>
+                        this.log.warn(`Poll failed: ${error instanceof Error ? error.message : error}`),
+                    ),
+                this.pollIntervalMs,
+            );
         }
     }
 
@@ -740,23 +782,21 @@ class AmazonKids extends utils.Adapter {
         const today = getDayLimit(data, weekday);
         this.limits.set(objectId, data);
         const base = `children.${objectId}`;
-        const windows = describeDay(findDay(data, weekday), '00:00').windowsText;
+        const planned = await this.getStateAsync(`${base}.schedule.limitTomorrow`);
+        if (!planned || planned.val === null) {
+            await this.syncLimitTomorrow(objectId);
+        }
         await Promise.all([
             this.setState(`${base}.limits.enabledToday`, today.enabled, true),
             this.setState(`${base}.limits.minutesToday`, today.minutes, true),
             this.setState(`${base}.limits.raw`, JSON.stringify(data), true),
-            this.setStateChangedAsync(`${base}.schedule.windowsToday`, windows, true),
-            this.setStateChangedAsync(`${base}.schedule.limitToday`, today.minutes, true),
-            this.setStateChangedAsync(
-                `${base}.schedule.learnFirstToday`,
-                describeDay(findDay(data, weekday), '00:00').learnFirst,
-                true,
+            ...SCHEDULE_COMMANDS.map(command =>
+                this.setStateChangedAsync(
+                    `${base}.schedule.${command}`,
+                    this.scheduleValue(data, weekday, command),
+                    true,
+                ),
             ),
-            this.setStateChangedAsync(`${base}.schedule.limitEnabledToday`, today.enabled, true),
-            ...Object.entries(GOAL_COMMANDS).map(([command, category]) => {
-                const minutes = describeDay(findDay(data, weekday), '00:00').goals[category.toLowerCase()];
-                return this.setStateChangedAsync(`${base}.schedule.${command}`, minutes ?? null, true);
-            }),
             this.updateToday(objectId, data, true),
         ]);
         await this.refreshAccess(objectId, child);
@@ -876,6 +916,157 @@ class AmazonKids extends utils.Adapter {
         }
     }
 
+    /**
+     * @param {number} minutes limit in minutes, 0 = locked all day, -1 = no limit
+     * @returns {{change: object, text: string}} change for changeDay and a log text
+     */
+    limitChange(minutes) {
+        if (minutes === 0) {
+            return {
+                change: { windows: [BLOCK_WINDOW] },
+                text: `locked with the window ${BLOCK_WINDOW.start}-${BLOCK_WINDOW.end}`,
+            };
+        }
+        if (minutes > 0) {
+            return { change: { minutes }, text: `set to ${minutes} minutes` };
+        }
+        return { change: { limitEnabled: false }, text: 'switched off' };
+    }
+
+    /**
+     * @returns {string} English name of the next weekday
+     */
+    tomorrowWeekday() {
+        const today = getWeekday(this.getTimeZone());
+        return WEEKDAY_NAMES[(WEEKDAY_NAMES.indexOf(today) + 1) % 7];
+    }
+
+    /**
+     * @param {object} config weekly rules
+     * @param {string} weekday English weekday name
+     * @returns {number} total screen time limit in minutes, -1 when the limit is off
+     */
+    limitOf(config, weekday) {
+        return this.limitShown(config, weekday) ?? 0;
+    }
+
+    /**
+     * @param {object} config weekly rules
+     * @param {string} weekday English weekday name
+     * @returns {boolean} true when the day is locked with the one minute window
+     */
+    isBlocked(config, weekday) {
+        const windows = describeDay(findDay(config, weekday), '00:00').windows;
+        return windows.length === 1 && windows[0].start === BLOCK_WINDOW.start && windows[0].end === BLOCK_WINDOW.end;
+    }
+
+    /**
+     * The limit the way limitToday is written: 0 = locked all day, -1 = no limit.
+     *
+     * @param {object} config weekly rules
+     * @param {string} weekday English weekday name
+     * @returns {number | null} limit in minutes, null when it is not known
+     */
+    limitShown(config, weekday) {
+        if (this.isBlocked(config, weekday)) {
+            return 0;
+        }
+        const day = getDayLimit(config, weekday);
+        return day.enabled ? day.minutes : -1;
+    }
+
+    /**
+     * @param {object} data time limit configuration
+     * @param {string} weekday English weekday name
+     * @param {string} command schedule state name
+     * @returns {string | number | boolean | null | undefined} value of that state, undefined for other states
+     */
+    scheduleValue(data, weekday, command) {
+        const day = describeDay(findDay(data, weekday), '00:00');
+        if (command === 'windowsToday') {
+            return day.windowsText;
+        }
+        if (command === 'limitToday') {
+            return this.limitShown(data, weekday);
+        }
+        if (command === 'learnFirstToday') {
+            return day.learnFirst;
+        }
+        if (command === 'limitEnabledToday') {
+            return getDayLimit(data, weekday).enabled;
+        }
+        if (command in GOAL_COMMANDS) {
+            return day.goals[GOAL_COMMANDS[command].toLowerCase()] ?? null;
+        }
+        return undefined;
+    }
+
+    /**
+     * Acknowledges a command state with the value that is valid now, also when
+     * the command was rejected or changed nothing.
+     *
+     * @param {string} objectId child object ID
+     * @param {string} command state name below schedule
+     */
+    async ackSchedule(objectId, command) {
+        try {
+            const data = this.limits.get(objectId);
+            const value = data ? this.scheduleValue(data, getWeekday(this.getTimeZone()), command) : undefined;
+            if (value !== undefined) {
+                await this.setState(`children.${objectId}.schedule.${command}`, value, true);
+            }
+        } catch (error) {
+            this.log.debug(`Could not acknowledge ${command}: ${error instanceof Error ? error.message : error}`);
+        }
+    }
+
+    /**
+     * Sets limitTomorrow to the limit of the next weekday, taken from the
+     * template or, without a template, from the current rules.
+     *
+     * @param {string} objectId child object ID
+     */
+    async syncLimitTomorrow(objectId) {
+        try {
+            const source = (await this.readTemplate(objectId)) || this.limits.get(objectId);
+            if (source) {
+                const minutes = this.limitOf(source, this.tomorrowWeekday());
+                this.syncedLimits.set(objectId, minutes);
+                await this.setState(`children.${objectId}.schedule.limitTomorrow`, minutes, true);
+            }
+        } catch (error) {
+            this.log.debug(`Could not set limitTomorrow of ${objectId}: ${error.message}`);
+        }
+    }
+
+    /**
+     * Sets the limit chosen for the new day when it differs from the template,
+     * then limitTomorrow shows the limit of the following day again.
+     *
+     * @param {string} objectId child object ID
+     * @param {{name: string, directedId: string}} child child profile
+     */
+    async applyLimitTomorrow(objectId, child) {
+        const state = await this.getStateAsync(`children.${objectId}.schedule.limitTomorrow`);
+        const planned = Math.round(Number(state?.val));
+        try {
+            if (state && state.val !== null && Number.isFinite(planned) && planned >= -1) {
+                const weekday = getWeekday(this.getTimeZone());
+                const current = await this.client.getBaseTimeLimits(child.directedId);
+                // Without a template only a value changed since the last start counts as a choice.
+                const template = await this.readTemplate(objectId);
+                const reference = template ? this.limitOf(template, weekday) : this.syncedLimits.get(objectId);
+                if (reference !== undefined && planned !== reference && planned !== this.limitOf(current, weekday)) {
+                    const { change, text } = this.limitChange(planned);
+                    await this.writeSchedule(objectId, child, config => changeDay(config, weekday, change));
+                    this.log.info(`Screen time of ${child.name} on ${weekday} ${text}`);
+                }
+            }
+        } finally {
+            await this.syncLimitTomorrow(objectId);
+        }
+    }
+
     async restoreDaily() {
         this.restoreTimer = null;
         if (this.unloaded || !this.client) {
@@ -887,8 +1078,9 @@ class AmazonKids extends utils.Adapter {
                 if (enabled && enabled.val === true) {
                     await this.restoreTemplate(objectId, child);
                 }
+                await this.applyLimitTomorrow(objectId, child);
             } catch (error) {
-                await this.handleError(error);
+                await this.handleError(error, true);
             }
         }
     }
@@ -931,17 +1123,32 @@ class AmazonKids extends utils.Adapter {
             );
         } else if (command === 'limitToday') {
             const minutes = Math.round(Number(state.val));
-            if (!Number.isFinite(minutes) || minutes < 1 || minutes > MINUTES_MAX) {
-                this.log.warn(`Ignoring ${base}.limitToday: value must be between 1 and ${MINUTES_MAX} minutes`);
+            if (!Number.isFinite(minutes) || minutes < -1 || minutes > MINUTES_MAX) {
+                this.log.warn(`Ignoring ${base}.limitToday: value must be between -1 and ${MINUTES_MAX} minutes`);
                 return;
             }
-            await this.writeSchedule(objectId, child, current => changeDay(current, weekday, { minutes }));
-            this.log.info(`Screen time limit of ${child.name} on ${weekday} set to ${minutes} minutes`);
+            const { change, text } = this.limitChange(minutes);
+            await this.writeSchedule(objectId, child, current => changeDay(current, weekday, change));
+            this.log.info(`Screen time of ${child.name} on ${weekday} ${text}`);
+        } else if (command === 'limitTomorrow') {
+            const minutes = Math.round(Number(state.val));
+            if (!Number.isFinite(minutes) || minutes < -1 || minutes > MINUTES_MAX) {
+                this.log.warn(`Ignoring ${base}.limitTomorrow: value must be between -1 and ${MINUTES_MAX} minutes`);
+                await this.syncLimitTomorrow(objectId);
+                return;
+            }
+            await this.setState(`${base}.limitTomorrow`, minutes, true);
+            this.log.info(
+                minutes >= 0
+                    ? `Screen time limit of ${child.name} for the next day set to ${minutes} minutes`
+                    : `Screen time limit of ${child.name} for the next day set to no limit`,
+            );
         } else if (command === 'saveTemplate') {
             if (state.val) {
                 const current = await this.client.getBaseTimeLimits(child.directedId);
                 await this.setState(`${base}.template`, JSON.stringify(current), true);
                 this.log.info(`Weekly rules of ${child.name} saved as template`);
+                await this.syncLimitTomorrow(objectId);
             }
         } else if (command === 'restoreTemplate') {
             if (state.val) {
@@ -958,6 +1165,7 @@ class AmazonKids extends utils.Adapter {
             }
             if (valid) {
                 await this.setState(`${base}.template`, String(state.val), true);
+                await this.syncLimitTomorrow(objectId);
             } else {
                 this.log.warn(`Ignoring ${base}.template: not a complete set of weekly rules`);
             }
@@ -1048,7 +1256,7 @@ class AmazonKids extends utils.Adapter {
             const count = result.endpoints.length;
             this.log.debug(`Found ${count} dashboard endpoints in ${result.scripts} scripts, see info.endpoints`);
         } catch (error) {
-            await this.handleError(error);
+            await this.handleError(error, true);
         }
     }
 
@@ -1133,11 +1341,20 @@ class AmazonKids extends utils.Adapter {
         );
     }
 
-    async handleError(error) {
+    /**
+     * @param {unknown} error what went wrong
+     * @param {boolean} [command] the error comes from a command, not from polling
+     */
+    async handleError(error, command = false) {
         if (this.unloaded) {
             return;
         }
         const message = error instanceof Error ? error.message : String(error);
+        if (command && !(error instanceof AuthError)) {
+            // The dashboard answered, only this command failed: the connection stays as it is.
+            this.log.warn(`Command failed: ${message}`);
+            return;
+        }
         await this.setState('info.connection', false, true);
         if (message === this.lastError) {
             this.log.debug(`Parent Dashboard request failed again: ${message}`);
@@ -1149,7 +1366,7 @@ class AmazonKids extends utils.Adapter {
         } else if (this.manualCookies) {
             this.log.error(`${message}. Paste fresh session cookies into the instance settings.`);
         } else {
-            this.log.error(`${message}. A new Amazon login is required.`);
+            this.log.error(`${message}. Renewing the session did not help, write true to info.login to sign in again.`);
         }
     }
 
@@ -1201,7 +1418,11 @@ class AmazonKids extends utils.Adapter {
         const base = `children.${objectId}.control`;
         try {
             if (channel === 'schedule') {
-                await this.onScheduleCommand(objectId, child, command, state);
+                try {
+                    await this.onScheduleCommand(objectId, child, command, state);
+                } finally {
+                    await this.ackSchedule(objectId, command);
+                }
                 return;
             }
             if (channel === 'access') {
@@ -1252,7 +1473,7 @@ class AmazonKids extends utils.Adapter {
                 await this.setState(`${base}.bonusTime`, 0, true);
             }
         } catch (error) {
-            await this.handleError(error);
+            await this.handleError(error, true);
         }
     }
 
@@ -1462,7 +1683,7 @@ class AmazonKids extends utils.Adapter {
             await this.setState(`${base}.${command}`, enable, true);
             this.logCommand(`${command} of ${device.name} ${enable ? 'on' : 'off'}`, answer);
         } catch (error) {
-            await this.handleError(error);
+            await this.handleError(error, true);
         }
     }
 
@@ -1502,7 +1723,7 @@ class AmazonKids extends utils.Adapter {
                 );
             }
         } catch (error) {
-            await this.handleError(error);
+            await this.handleError(error, true);
         }
     }
 

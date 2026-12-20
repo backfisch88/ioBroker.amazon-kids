@@ -166,12 +166,27 @@ describe('ParentDashboard', () => {
     it('reports a rejected session without endless retries', async () => {
         const { client, calls } = createClient(() => fakeResponse(403));
         await assert.rejects(client.pauseDevices('id1', 5), AuthError);
-        assert.strictEqual(calls.length, 2);
+        assert.strictEqual(calls.length, 3);
     });
-    it('renews the session once when the dashboard keeps rejecting a command', async () => {
+    it('starts over with the login cookies when the dashboard cookies went stale', async () => {
+        let renewals = 0;
+        const { client, calls } = createClient((url, init) =>
+            init.headers.cookie.includes('stale') ? fakeResponse(403) : fakeResponse(200, { json: {} }),
+        );
+        client.renew = async () => {
+            renewals++;
+            return true;
+        };
+        client.cookies.set('stale', '1');
+        await client.pauseDevices('id1', 5);
+        assert.strictEqual(renewals, 0);
+        assert.ok(!calls[calls.length - 1].init.headers.cookie.includes('stale'));
+        assert.match(calls[calls.length - 1].init.headers.cookie, /session-id=1/);
+    });
+    it('renews the session once when the login cookies are rejected as well', async () => {
         let renewals = 0;
         let renewed = false;
-        const { client, calls } = createClient(() => (renewed ? fakeResponse(200, { json: {} }) : fakeResponse(403)));
+        const { client } = createClient(() => (renewed ? fakeResponse(200, { json: {} }) : fakeResponse(403)));
         client.renew = async () => {
             renewals++;
             renewed = true;
@@ -179,7 +194,17 @@ describe('ParentDashboard', () => {
         };
         await client.pauseDevices('id1', 5);
         assert.strictEqual(renewals, 1);
-        assert.strictEqual(calls.length, 3);
+    });
+    it('fetches the CSRF token before a command when there is none', async () => {
+        const { client, calls } = createClient((url, init, n) =>
+            n === 1
+                ? fakeResponse(200, { cookies: ['ft-panda-csrf-token=FRESH; Path=/; Secure'] })
+                : fakeResponse(200, { json: {} }),
+        );
+        client.cookies.delete('ft-panda-csrf-token');
+        await client.pauseDevices('id1', 5);
+        assert.strictEqual(calls[0].init.method, 'GET');
+        assert.strictEqual(calls[1].init.headers['x-amzn-csrf'], 'FRESH');
     });
     it('reports a rejection when the renewed session is rejected as well', async () => {
         let renewals = 0;
@@ -248,6 +273,22 @@ describe('login proxy patch', () => {
         assert.deepStrictEqual(stripUpgradeDirective(['upgrade-insecure-requests', 'frame-ancestors none']), [
             'frame-ancestors none',
         ]);
+    });
+
+    it('starts the login without the patch when it cannot be applied', () => {
+        const { AmazonLogin } = require('../lib/login');
+        const brokenRequire = Object.assign(
+            () => {
+                throw new Error('no module');
+            },
+            {
+                resolve() {
+                    throw new Error('cannot resolve');
+                },
+            },
+        );
+        assert.strictEqual(new AmazonLogin(undefined, brokenRequire).patchError, 'cannot resolve');
+        assert.strictEqual(new AmazonLogin().patchError, '');
     });
 
     it('cleans the headers of responses passing the real proxy middleware', async () => {
